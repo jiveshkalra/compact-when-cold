@@ -1,0 +1,5 @@
+{
+  "name": "compact-when-cold",
+  "owner": { "name": "Jivesh Kalra" },
+  "plugins": [{ "name": "compact-when-cold", "source": "./" }]
+}

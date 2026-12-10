@@ -6,6 +6,8 @@ const MIN_PING_MS = 60 * 1000
 const AUTO_WARM_MS = 3 * 60 * 60 * 1000
 const DEFAULT_WINDOW_MS = 6 * 60 * 60 * 1000
 const BIG_TOKENS = 50000
+// How long before the cache lapses the idle compaction runs: the summary request must still read a warm cache.
+const COMPACT_AHEAD_MS = 5 * 60 * 1000
 const PING_PROMPT = 'Reply with the single word: warm'
 const KEY_DEADLINE = 'deadline'
 const KEY_EVERY = 'every'
@@ -44,6 +46,8 @@ export type State = {
   coldWritePending: boolean
   misses: Miss[]
   pending: { cancel: () => void } | null
+  compactTimer: { cancel: () => void } | null
+  idleCompacted: boolean
   held: string[] | null
   testCommand: string
   compactions: number
@@ -131,6 +135,8 @@ export function resetForClear(s: State) {
   s.ackedAt = 0
   s.coldWritePending = false
   s.misses = []
+  s.idleCompacted = false
+  disarmCompact(s)
   disarm(s)
 }
 
@@ -152,6 +158,44 @@ function statusText(s: State, now: number): string | undefined {
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
   const nextText = s.lastRequestAt ? ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}` : ' · waiting for the first turn'
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
+}
+
+function disarmCompact(s: State) {
+  if (s.compactTimer) s.compactTimer.cancel()
+  s.compactTimer = null
+}
+
+function compactAhead(s: State): number {
+  return Math.min(COMPACT_AHEAD_MS, Math.floor(s.ttlMs / 4))
+}
+
+/**
+ * First layer: a big session that has sat idle compacts itself shortly before its cache lapses, between turns, while the
+ * old context is still cheap to read (a summary of a cold context would re-write it in full). keepwarm sessions skip it:
+ * their pings hold the cache. A message that still finds the cache cold is handled in prompt.submit.
+ */
+async function armCompact($: EngineInterface, s: State) {
+  disarmCompact(s)
+  if (s.guard !== 'compact' || s.compacted || s.idleCompacted || !s.lastRequestAt || s.ctx < s.bigTokens) return
+  const now = await $.clock.now()
+  if (s.deadline > now) return
+  const delay = s.lastRequestAt + s.ttlMs - compactAhead(s) - now
+  if (delay <= 0) return
+  s.compactTimer = $.clock.after(delay, () => { void idleCompact($, s) })
+}
+
+async function idleCompact($: EngineInterface, s: State) {
+  s.compactTimer = null
+  const now = await $.clock.now()
+  // A turn since re-armed the timer, so this callback is stale; a lapsed cache is handled when a message arrives.
+  if (s.compacted || s.guard !== 'compact' || s.deadline > now) return
+  if (now - s.lastRequestAt < s.ttlMs - compactAhead(s) - 1000 || isCold(s, now)) return
+  // One per user turn: a compaction that leaves the context big must not repeat every hour of idle.
+  s.idleCompacted = true
+  $.ui.log(`compact-when-cold: idle ${fmtDuration(now - s.lastRequestAt)} with ${s.ctx.toLocaleString('en-US')} tokens of context; compacting now, while the cache is still warm, so the next message does not re-write it.`)
+  const ok = await compactNow($, s)
+  // A turn has to run before the cache can be called cold again; until then nothing is held.
+  if (ok) s.compacted = true
 }
 
 /** Compacts through the path the session accepts; resolves false when it could not. */
@@ -179,22 +223,28 @@ async function compactNow($: EngineInterface, s: State): Promise<boolean> {
 
 /**
  * The host refuses a compaction from inside a prompt.submit hook (it would compact under the turn the hook holds), so the
- * hook drops the message, this runs detached, and the same text is submitted again once the compaction is over. A message
- * must never be lost: whatever happens to the compaction, every held text is sent, in the order it arrived.
+ * hook drops the message, this runs detached, and the same text is submitted again once the compaction is over, in the
+ * order it arrived. If the compaction fails nothing is sent: a cold full-context send is what the guard exists to stop,
+ * so the person gets the held text back in one line, compacts, and sends it again. The next cold message tries again.
  */
 async function compactThenResend($: EngineInterface, s: State) {
   const ok = await compactNow($, s)
-  // A turn has to run before the cache can be called cold again; until then nothing is held a second time.
-  s.compacted = true
   const texts = s.held ?? []
   s.held = null
-  const what = texts.length === 1 ? 'your message' : `${texts.length} held messages`
-  $.ui.log(ok ? `compact-when-cold: compacted; sending ${what} now.` : `compact-when-cold: compaction failed; sending ${what} with the full context.`)
+  if (!ok) {
+    const line = `compact-when-cold: the cache is cold and compaction failed, so ${texts.length === 1 ? 'your message was' : 'your ' + texts.length + ' messages were'} NOT sent. Run /compact, then send ${texts.length === 1 ? 'it' : 'them'} again: ${texts.map(t => JSON.stringify(t)).join(' | ')}`
+    $.ui.log(line)
+    $.ui.toast('Cache is cold and compaction failed: message not sent. Run /compact, then resend.')
+    return
+  }
+  // A turn has to run before the cache can be called cold again; until then nothing is held a second time.
+  s.compacted = true
+  $.ui.log(`compact-when-cold: compacted; sending ${texts.length === 1 ? 'your message' : texts.length + ' held messages'} now.`)
   for (const text of texts) {
     try {
       await $.prompt.submit({ text, asUser: true })
     } catch (err) {
-      $.ui.log(`compact-when-cold: could not resend a held message (${err instanceof Error ? err.message : String(err)}). It was: ${text}`)
+      $.ui.log(`compact-when-cold: could not resend a held message (${err instanceof Error ? err.message : String(err)}), so it was NOT sent. It was: ${JSON.stringify(text)}`)
     }
   }
 }
@@ -238,6 +288,8 @@ async function stop($: EngineInterface, s: State, why: string | null, forgetAlwa
     await $.store.delete(KEY_ALWAYS)
   }
   $.ui.status(statusText(s, await $.clock.now()))
+  // keepwarm no longer holds the cache, so the idle compaction takes over.
+  await armCompact($, s)
 }
 
 async function arm($: EngineInterface, s: State) {
@@ -314,7 +366,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, held: null, testCommand: 'compact', compactions: 0, last: null, stopped: null,
+    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, idleCompacted: false, held: null, testCommand: 'compact', compactions: 0, last: null, stopped: null,
   }
 }
 
@@ -382,6 +434,7 @@ export const register: Register = on => {
     // The resume payload may omit the model; without it the guard cannot price the cold write.
     if (!s.lastModel) s.lastModel = await $.session.model()
     if (line) $.ui.log(line)
+    await armCompact($, s)
     return r
   })
 
@@ -434,11 +487,12 @@ export const register: Register = on => {
   // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'plugin') return next(e)
+    s.idleCompacted = false
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     // Held while a compaction runs, whether or not it is cold by the clock any more: it goes out after, in order.
     if (s.held) {
       s.held.push(e.text)
-      return { drop: 'compact-when-cold: compacting the old conversation; this message is sent right after, nothing to resend.' }
+      return { drop: 'compact-when-cold: compacting the old conversation first; this message follows the earlier one.' }
     }
     const now = await $.clock.now()
     if (!isCold(s, now) || s.ctx < s.bigTokens) return next(e)
@@ -453,12 +507,12 @@ export const register: Register = on => {
       s.coldWritePending = true
       return next(e)
     }
-    $.ui.log(`compact-when-cold: ${guardText(s, now)} Holding this message, compacting, then sending the same message.`)
+    $.ui.log(`compact-when-cold: ${guardText(s, now)} Holding this message, compacting, then sending the same message. If compaction fails it stays unsent.`)
     s.held = [e.text]
     s.coldWritePending = true
     // Detached: a command cannot run inside the hook the turn waits on.
     void $.clock.after(0, () => { void compactThenResend($, s) })
-    return { drop: 'compact-when-cold: the prompt cache went cold, so the conversation is compacted first. This message is sent right after, nothing to resend.' }
+    return { drop: 'compact-when-cold: the prompt cache is cold, so the conversation is compacted before this message is sent. If compaction fails the message stays unsent and you are told to run /compact and resend.' }
   })
 
   on('turn.step', async function* ($, e, next) {
@@ -497,6 +551,7 @@ export const register: Register = on => {
     }
     s.coldWritePending = false
     await arm($, s)
+    await armCompact($, s)
     return r
   })
 
@@ -508,6 +563,7 @@ export const register: Register = on => {
       s.ctx = 0
       s.ackedAt = 0
       disarm(s)
+      disarmCompact(s)
     }
     return r
   })

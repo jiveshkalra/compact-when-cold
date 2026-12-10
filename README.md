@@ -7,16 +7,21 @@ says so in one line, and then sends the same message.
 
 ## What it does
 
-- **Compacts a cold, big session before your message goes out, and then sends that same message.**
-  When the cache has lapsed and the context is over 50k tokens, a message that arrives is held, the
-  session compacts (the same compaction `/compact` does), and the message is sent again automatically.
-  Nobody has to resend. Messages that arrive while it compacts are held too and sent in order. It works
-  in the terminal and in SDK hosts such as T3 Code, automation messages included. If compaction fails
-  for any reason, the held messages are sent with the full context; a message is never lost.
-  A held message answers its sender with a "prompt dropped by a hook" line first (that is the hold);
-  the real answer follows once the compaction is done. Messages with images, or notices the engine
-  adds itself, cannot be resent as plain text, so they are sent as they are, without compaction.
-  Nothing runs while a thread is idle, so threads that never come back cost nothing.
+- **An idle big session compacts itself before its cache lapses.** After 55 idle minutes with over 50k
+  tokens of context, it compacts while the old context is still cheap to read, so the next message
+  re-writes a short summary instead of the whole conversation. Sessions with `/keepwarm` on skip this
+  while the pings hold the cache.
+- **A message that finds the cache cold and the context big is held, the session compacts, and the same
+  message is sent again automatically.** This covers a session resumed after a long break, or one the idle
+  compaction did not reach. Nobody has to resend; messages that arrive during the compaction are held
+  too and sent in order. It works in the terminal and in SDK hosts such as T3 Code, automation messages
+  included. The sender first sees a "prompt dropped by a hook" line (that is the hold); the real answer
+  follows once the compaction is done.
+- **If that compaction fails, the message is not sent.** One line says the cache is cold and compaction
+  failed, to run `/compact` and send it again, and repeats the held text so nothing is lost. A cold full
+  context is never sent without a person acting. (`/cache-tax guard warn` sends it with its price instead.)
+  Messages with images, or notices the engine adds itself, cannot be resent as plain text, so they are
+  sent as they are.
 - **Keeps the cache warm while you're away.** `/keepwarm` (six hours by default, or `/keepwarm 90m`)
   sends one small cache-read ping after 50 idle minutes. It stops by itself once a ping finds the
   cache already gone.

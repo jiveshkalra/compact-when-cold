@@ -7,15 +7,16 @@ says so in one line, and then sends the same message.
 
 ## What it does
 
-- **Compacts a big session before its cache lapses.** When a session with over 50k tokens of context
-  has been idle for 55 minutes (the cache lives one hour), it compacts while the old context is still
-  cheap to read, so the next message re-writes a short summary instead of the whole conversation. It
-  works in the terminal and in SDK hosts such as T3 Code. Nothing is ever held or blocked: a message
-  that arrives while the compaction runs waits for it to finish, like any message in a busy session.
-- **A message that finds the cache already cold goes out at once.** The host does not allow compaction
-  from inside the send, and a summary of a cold context re-writes it anyway, so the message is sent
-  and the session compacts right after the answer lands. If compaction fails, the context stays.
-- Sessions with `/keepwarm` on skip the idle compaction while the pings hold the cache.
+- **Compacts a cold, big session before your message goes out, and then sends that same message.**
+  When the cache has lapsed and the context is over 50k tokens, a message that arrives is held, the
+  session compacts (the same compaction `/compact` does), and the message is sent again automatically.
+  Nobody has to resend. Messages that arrive while it compacts are held too and sent in order. It works
+  in the terminal and in SDK hosts such as T3 Code, automation messages included. If compaction fails
+  for any reason, the held messages are sent with the full context; a message is never lost.
+  A held message answers its sender with a "prompt dropped by a hook" line first (that is the hold);
+  the real answer follows once the compaction is done. Messages with images, or notices the engine
+  adds itself, cannot be resent as plain text, so they are sent as they are, without compaction.
+  Nothing runs while a thread is idle, so threads that never come back cost nothing.
 - **Keeps the cache warm while you're away.** `/keepwarm` (six hours by default, or `/keepwarm 90m`)
   sends one small cache-read ping after 50 idle minutes. It stops by itself once a ping finds the
   cache already gone.
@@ -26,9 +27,10 @@ says so in one line, and then sends the same message.
 Compacting still reads the old conversation once, to write its summary. Every turn after that starts
 from the short summary instead of the whole history.
 
-Test knobs, unset in normal use: `COMPACT_WHEN_COLD_TTL_MS` (cache lifetime) and
-`COMPACT_WHEN_COLD_BIG_TOKENS` (what counts as big). Set `COMPACT_WHEN_COLD_TTL_MS=2000` and
-`COMPACT_WHEN_COLD_BIG_TOKENS=1` on a Haiku session to see a compaction after a few seconds of idle.
+Test knobs, unset in normal use: `COMPACT_WHEN_COLD_TTL_MS` (cache lifetime), `COMPACT_WHEN_COLD_BIG_TOKENS`
+(what counts as big) and `COMPACT_WHEN_COLD_TEST_COMMAND` (a bad command name, to make compaction fail).
+Resume a Haiku session with `COMPACT_WHEN_COLD_TTL_MS=2000 COMPACT_WHEN_COLD_BIG_TOKENS=1000` and send a message
+to see the hold, the compaction and the answer.
 Run with `--debug-file` and look for `compact-when-cold` lines; SDK hosts also receive them as `ui_log` events.
 
 ## Install

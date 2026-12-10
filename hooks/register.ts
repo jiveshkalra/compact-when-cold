@@ -6,6 +6,8 @@ const MIN_PING_MS = 60 * 1000
 const AUTO_WARM_MS = 3 * 60 * 60 * 1000
 const DEFAULT_WINDOW_MS = 6 * 60 * 60 * 1000
 const BIG_TOKENS = 50000
+// How long before the cache lapses the idle compaction runs: the summary request must still read a warm cache.
+const COMPACT_AHEAD_MS = 5 * 60 * 1000
 const PING_PROMPT = 'Reply with the single word: warm'
 const KEY_DEADLINE = 'deadline'
 const KEY_EVERY = 'every'
@@ -38,10 +40,16 @@ export type State = {
   ctx: number
   compacted: boolean
   guard: GuardMode
+  ttlMs: number
+  bigTokens: number
   ackedAt: number
   coldWritePending: boolean
   misses: Miss[]
   pending: { cancel: () => void } | null
+  compactTimer: { cancel: () => void } | null
+  compactAfterSend: boolean
+  idleCompacted: boolean
+  compactions: number
   last: PingRecord | null
   stopped: string | null
 }
@@ -97,14 +105,14 @@ function breakEvenPings(s: State): number | null {
 }
 
 function isCold(s: State, now: number): boolean {
-  return s.lastRequestAt > 0 && !s.compacted && now - s.lastRequestAt >= TTL_MS
+  return s.lastRequestAt > 0 && !s.compacted && now - s.lastRequestAt >= s.ttlMs
 }
 
 function guardText(s: State, now: number): string {
   const price = priceOf(s.lastModel)
   const rate = price ? `$${price[1]}/MTok` : 'the cache-write rate'
   const warm = warmUsd(s)
-  return `the prompt cache went cold ${fmtDuration(now - s.lastRequestAt - TTL_MS)} ago. Sending this re-writes ` +
+  return `the prompt cache went cold ${fmtDuration(now - s.lastRequestAt - s.ttlMs)} ago. Sending this re-writes ` +
     `${s.ctx.toLocaleString('en-US')} tokens at ${rate} = ${fmtUsd(coldUsd(s))}` +
     (warm == null ? '' : ` (a warm turn would have cost ${fmtUsd(warm)})`) + '.'
 }
@@ -126,6 +134,9 @@ export function resetForClear(s: State) {
   s.ackedAt = 0
   s.coldWritePending = false
   s.misses = []
+  s.compactAfterSend = false
+  s.idleCompacted = false
+  disarmCompact(s)
   disarm(s)
 }
 
@@ -136,7 +147,7 @@ export function seedFromResume(s: State, e: ResumeFields, now: number): string |
   if (typeof e.seconds_since_last_response === 'number') s.lastRequestAt = now - e.seconds_since_last_response * 1000
   if (typeof e.model === 'string') s.lastModel = e.model
   s.compacted = false
-  if (e.prompt_cache_likely_expired !== true || s.ctx < BIG_TOKENS) return null
+  if (e.prompt_cache_likely_expired !== true || s.ctx < s.bigTokens) return null
   const usd = typeof e.estimated_cache_write_usd === 'number' ? fmtUsd(e.estimated_cache_write_usd) : fmtUsd(coldUsd(s))
   return `resuming cold. The first message re-writes ${s.ctx.toLocaleString('en-US')} tokens, about ${usd}. /clear and paste a summary if you only need the conclusions.`
 }
@@ -147,6 +158,60 @@ function statusText(s: State, now: number): string | undefined {
   const pingText = s.last ? ` · last ping read ${fmtTok(s.last.read)} ${fmtUsd(s.last.usd)}` : ''
   const nextText = s.lastRequestAt ? ` · ping in ${fmtDuration(s.lastRequestAt + s.every - now)}` : ' · waiting for the first turn'
   return `keepwarm ${fmtDuration(s.deadline - now)} left${nextText}${pingText}`
+}
+
+function disarmCompact(s: State) {
+  if (s.compactTimer) s.compactTimer.cancel()
+  s.compactTimer = null
+}
+
+function compactAhead(s: State): number {
+  return Math.min(COMPACT_AHEAD_MS, Math.floor(s.ttlMs / 4))
+}
+
+/**
+ * The host refuses `$.session.compact()` from inside a prompt.submit hook (it would compact under the turn the hook holds),
+ * and compacting an already-cold cache costs a full cold write for the summary request. So the compaction runs while the
+ * cache is still warm, shortly before it lapses, between turns, and no message is ever held. keepwarm sessions skip it:
+ * their pings hold the cache, so the old context is still cheap to read.
+ */
+async function armCompact($: EngineInterface, s: State) {
+  disarmCompact(s)
+  if (s.guard !== 'compact' || s.compacted || s.idleCompacted || !s.lastRequestAt || s.ctx < s.bigTokens) return
+  const now = await $.clock.now()
+  if (s.deadline > now) return
+  const delay = s.lastRequestAt + s.ttlMs - compactAhead(s) - now
+  if (delay <= 0) return
+  s.compactTimer = $.clock.after(delay, () => { void idleCompact($, s) })
+}
+
+async function idleCompact($: EngineInterface, s: State) {
+  s.compactTimer = null
+  const now = await $.clock.now()
+  // A turn since re-armed the timer, so this callback is stale; a lapsed cache is handled after the send instead.
+  if (s.compacted || s.guard !== 'compact' || s.deadline > now) return
+  if (now - s.lastRequestAt < s.ttlMs - compactAhead(s) - 1000 || isCold(s, now)) return
+  // One per user turn: a compaction that leaves the context big must not repeat every hour of idle.
+  s.idleCompacted = true
+  $.ui.log(`compact-when-cold: idle ${fmtDuration(now - s.lastRequestAt)} with ${s.ctx.toLocaleString('en-US')} tokens of context; compacting now, while the cache is still warm, so the next message does not re-write it.`)
+  await compactNow($, s)
+}
+
+async function compactNow($: EngineInterface, s: State) {
+  try {
+    const r = await $.session.compact()
+    if (r.skip) $.ui.log(`compact-when-cold: compaction skipped (${r.skip}).`)
+    return
+  } catch (err) {
+    const why = err instanceof Error ? err.message : String(err)
+    // Headless sessions (claude -p, the Agent SDK, so T3 Code) refuse $.session.compact but compact through the /compact command, which waits for the session to be idle.
+    if (!/headless/.test(why)) return $.ui.log(`compact-when-cold: could not compact (${why}); the full context stays.`)
+  }
+  try {
+    await $.command.run({ command: 'compact' })
+  } catch (err) {
+    $.ui.log(`compact-when-cold: could not compact (${err instanceof Error ? err.message : String(err)}); the full context stays.`)
+  }
 }
 
 function disarm(s: State) {
@@ -246,7 +311,7 @@ function card(s: State, now: number): string {
   if (s.compacted) lines.push('state       reset by compaction, waiting for the first turn')
   else if (!s.lastRequestAt) lines.push('state       no request yet this session')
   else if (isCold(s, now)) lines.push(`state       COLD, last request ${fmtDuration(now - s.lastRequestAt)} ago`)
-  else lines.push(`state       warm, ${fmtDuration(s.lastRequestAt + TTL_MS - now)} left`)
+  else lines.push(`state       warm, ${fmtDuration(s.lastRequestAt + s.ttlMs - now)} left`)
   lines.push(`context     ${s.ctx.toLocaleString('en-US')} tokens`)
   lines.push(`cold cost   ${fmtUsd(coldUsd(s))} to re-write it (warm turn ${fmtUsd(warmUsd(s))})`)
   const always = s.always ? ' (always)' : ''
@@ -255,6 +320,7 @@ function card(s: State, now: number): string {
   const pings = breakEvenPings(s)
   if (pings != null) lines.push(`break-even  up to ${pings} pings at the read rate cost one cold write, about ${fmtDuration(pings * s.every)} of idle at one ping per ${fmtDuration(s.every)}`)
   lines.push(`guard       ${s.guard === 'compact' ? 'compact first, then send (/cache-tax guard warn to send the full context)' : 'warn only (/cache-tax guard compact to compact a cold send first)'}`)
+  lines.push(`compactions  ${s.compactions} this session`)
   const paid = s.misses.reduce((a, m) => a + (m.usd ?? 0), 0)
   lines.push(`session     ${s.misses.length} cold write${s.misses.length === 1 ? '' : 's'} paid, ${fmtUsd(paid)}`)
   return lines.join('\n')
@@ -263,7 +329,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'compact', ackedAt: 0, coldWritePending: false, misses: [], pending: null, last: null, stopped: null,
+    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, compactAfterSend: false, idleCompacted: false, compactions: 0, last: null, stopped: null,
   }
 }
 
@@ -282,6 +348,11 @@ export const register: Register = on => {
     s.every = typeof savedEvery === 'number' && savedEvery >= MIN_PING_MS ? savedEvery : PING_AFTER_MS
     s.guard = savedGuard === 'warn' ? 'warn' : 'compact'
     s.always = (await $.store.get(KEY_ALWAYS)) === true
+    // Test knobs, unset in normal use: a shorter cache lifetime and a smaller "big" make a cold send reproducible in seconds.
+    const ttlKnob = Number(await $.env.get('COMPACT_WHEN_COLD_TTL_MS'))
+    const bigKnob = Number(await $.env.get('COMPACT_WHEN_COLD_BIG_TOKENS'))
+    s.ttlMs = ttlKnob > 0 ? ttlKnob : TTL_MS
+    s.bigTokens = bigKnob > 0 ? bigKnob : BIG_TOKENS
     // Always means a fresh default window every session, whatever the last one left behind.
     if (s.always) await startWindow($, s, DEFAULT_WINDOW_MS, PING_AFTER_MS)
     const usage = await $.session.usage()
@@ -324,6 +395,7 @@ export const register: Register = on => {
     // The resume payload may omit the model; without it the guard cannot price the cold write.
     if (!s.lastModel) s.lastModel = await $.session.model()
     if (line) $.ui.log(line)
+    await armCompact($, s)
     return r
   })
 
@@ -346,7 +418,7 @@ export const register: Register = on => {
       return { text: `keepwarm on for ${fmtDuration(DEFAULT_WINDOW_MS)}, a ping ${fmtDuration(PING_AFTER_MS)} after each idle stretch keeps the cache read, not re-written` }
     }
     if (words[0] !== 'status') {
-      const window = parseDuration(words[0])
+      const window = parseDuration(words[0] ?? '')
       if (window == null) return { text: 'keepwarm takes a window such as 6h or 90m, or always, off, or status' }
       // "every 2m" is a testing knob and lasts only for the window it was given with.
       let every = PING_AFTER_MS
@@ -376,25 +448,19 @@ export const register: Register = on => {
   // The message that pays. Only its first character is read.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin.kind === 'plugin') return next(e)
+    s.idleCompacted = false
     if (typeof e.text !== 'string' || e.text.trimStart().startsWith('/')) return next(e)
     const now = await $.clock.now()
-    if (!isCold(s, now) || s.ctx < BIG_TOKENS) return next(e)
+    if (!isCold(s, now) || s.ctx < s.bigTokens) return next(e)
     if (s.guard === 'warn') {
       $.ui.log(`${guardText(s, now)} Sending anyway; keepwarm will hold the cache for ${fmtDuration(AUTO_WARM_MS)} once it lands.`)
       s.coldWritePending = true
       return next(e)
     }
-    // Never pause: compact the cold context first, then let this same prompt through.
-    // The summary request still reads the old context once, but the turn that follows
-    // re-writes only the summary instead of the whole conversation.
-    $.ui.log(`compact-when-cold: ${guardText(s, now)} Compacting the old conversation first, then sending.`)
-    try {
-      const r = await $.session.compact()
-      if (r.skip) $.ui.log(`compact-when-cold: compaction skipped (${r.skip}); sending with the full context.`)
-    } catch (err) {
-      // $.session.compact rejects while a turn runs; the prompt still goes through.
-      $.ui.log(`compact-when-cold: could not compact here (${err instanceof Error ? err.message : String(err)}); sending with the full context.`)
-    }
+    // Never pause. The host refuses a compaction from inside this hook, and a summary of a cold context would re-write it
+    // in full anyway, so the message goes through now and the context is compacted once the turn lands.
+    $.ui.log(`compact-when-cold: ${guardText(s, now)} Sending now, then compacting once the answer is in so the next lapse costs a summary, not this context.`)
+    s.compactAfterSend = true
     s.coldWritePending = true
     return next(e)
   })
@@ -435,6 +501,14 @@ export const register: Register = on => {
     }
     s.coldWritePending = false
     await arm($, s)
+    if (s.compactAfterSend && s.guard === 'compact') {
+      s.compactAfterSend = false
+      // Detached from the hook so the answer is not held, and the engine has left the turn by then.
+      void $.clock.after(1000, () => { void compactNow($, s) })
+    } else {
+      s.compactAfterSend = false
+      await armCompact($, s)
+    }
     return r
   })
 
@@ -442,9 +516,11 @@ export const register: Register = on => {
     const r = await next(e)
     if (!e.agentId) {
       s.compacted = true
+      s.compactions += 1
       s.ctx = 0
       s.ackedAt = 0
       disarm(s)
+      disarmCompact(s)
     }
     return r
   })

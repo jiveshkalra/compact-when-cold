@@ -51,8 +51,8 @@ export type State = {
   held: string[] | null
   testCommand: string
   compactions: number
-  /** Sizes the engine reported for the latest compaction, read back when the line is written. */
-  lastCompaction: { before: number | null; after: number | null } | null
+  /** Who started the compaction in flight: this mod's idle layer or its hold-and-resend layer, or null when it is the person's or the engine's own. */
+  compactKind: 'idle' | 'hold' | null
   last: PingRecord | null
   stopped: string | null
 }
@@ -195,29 +195,32 @@ async function idleCompact($: EngineInterface, s: State) {
   // One per user turn: a compaction that leaves the context big must not repeat every hour of idle.
   s.idleCompacted = true
   $.ui.log(`compact-when-cold: idle ${fmtDuration(now - s.lastRequestAt)} with ${s.ctx.toLocaleString('en-US')} tokens of context; compacting now, while the cache is still warm, so the next message does not re-write it.`)
+  s.compactKind = 'idle'
   const ok = await compactNow($, s)
+  s.compactKind = null
   // A turn has to run before the cache can be called cold again; until then nothing is held.
-  if (ok) {
-    s.compacted = true
-    announce($, s, 'compacted while idle:', '.')
-  }
+  if (ok) s.compacted = true
 }
 
 /**
- * One line in the thread that a compaction happened, with the sizes the engine reported. Terminal and desktop draw it; SDK
- * hosts receive it as a `ui_log` event, which T3 Code 0.1.16 does not draw (it draws only the engine's own notices, and only
- * inside a run), so there the hold line is still the only sign.
+ * Says in the thread that this mod's compaction happened, with the sizes the engine reports. Two channels, because hosts differ:
+ * `$.ui.log` is drawn by the terminal and desktop app; T3 Code (0.1.16) ignores it, but draws a plugin command's answer as an
+ * assistant message. A command raised from inside its own hook is answered here, so it runs from the session.compact hook, not
+ * awaited (the compaction itself holds the command queue) and not from a timer (the mod's own hooks are skipped there).
  */
-function announce($: EngineInterface, s: State, lead: string, tail: string) {
-  const c = s.lastCompaction
-  const sizes = c && c.before != null && c.after != null ? ` ${fmtTok(c.before)} → ${fmtTok(c.after)} tokens` : ''
-  $.ui.log(`compact-when-cold: ${lead}${sizes}${tail}`)
+function announceCompaction($: EngineInterface, s: State, before: number | undefined, after: number | undefined) {
+  const sizes = before != null && after != null ? ` ${fmtTok(before)} → ${fmtTok(after)} tokens` : ''
+  const held = s.held?.length ?? 0
+  const line = s.compactKind === 'hold'
+    ? `compacted${sizes}; sending ${held > 1 ? held + ' held messages' : 'your message'} now.`
+    : `compacted while idle:${sizes || ' done'}.`
+  $.ui.log(`compact-when-cold: ${line}`)
+  // The engine puts the plugin's name in front of a command's answer.
+  void $.command.run({ command: 'cache-tax', args: 'notice ' + line }).catch(err => $.ui.log(`compact-when-cold: could not show the compaction line (${err instanceof Error ? err.message : String(err)}).`))
 }
 
 /** Compacts through the path the session accepts; resolves false when it could not. */
 async function compactNow($: EngineInterface, s: State): Promise<boolean> {
-  // Filled by the session.compact hook once this compaction lands; a stale figure must never be reported.
-  s.lastCompaction = null
   try {
     const r = await $.session.compact()
     if (r.skip) $.ui.log(`compact-when-cold: compaction skipped (${r.skip}).`)
@@ -246,7 +249,9 @@ async function compactNow($: EngineInterface, s: State): Promise<boolean> {
  * so the person gets the held text back in one line, compacts, and sends it again. The next cold message tries again.
  */
 async function compactThenResend($: EngineInterface, s: State) {
+  s.compactKind = 'hold'
   const ok = await compactNow($, s)
+  s.compactKind = null
   const texts = s.held ?? []
   s.held = null
   if (!ok) {
@@ -257,7 +262,6 @@ async function compactThenResend($: EngineInterface, s: State) {
   }
   // A turn has to run before the cache can be called cold again; until then nothing is held a second time.
   s.compacted = true
-  announce($, s, 'compacted', `; sending ${texts.length === 1 ? 'your message' : texts.length + ' held messages'} now.`)
   for (const text of texts) {
     try {
       await $.prompt.submit({ text, asUser: true })
@@ -384,7 +388,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, idleCompacted: false, held: null, testCommand: 'compact', compactions: 0, lastCompaction: null, last: null, stopped: null,
+    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, idleCompacted: false, held: null, testCommand: 'compact', compactions: 0, compactKind: null, last: null, stopped: null,
   }
 }
 
@@ -493,6 +497,8 @@ export const register: Register = on => {
   on('command.run', { command: 'cache-tax' }, async ($, e) => {
     const words = String(e.args ?? '').trim().split(/\s+/).filter(Boolean)
     const now = await $.clock.now()
+    // Raised by this mod itself after a compaction it started (see session.compact); the text is the line shown.
+    if (words[0] === 'notice') return { text: words.slice(1).join(' ') }
     if (words[0] === 'guard') {
       if (words[1] !== 'warn' && words[1] !== 'compact') return { text: '/cache-tax guard takes warn or compact' }
       s.guard = words[1]
@@ -575,8 +581,8 @@ export const register: Register = on => {
 
   on('session.compact', async ($, e, next) => {
     const r = await next(e)
+    if (!e.agentId && !r.skip && s.compactKind) announceCompaction($, s, r.tokensBefore, r.tokensAfter)
     if (!e.agentId) {
-      s.lastCompaction = r.skip ? null : { before: r.tokensBefore ?? null, after: r.tokensAfter ?? null }
       s.compacted = true
       s.compactions += 1
       s.ctx = 0

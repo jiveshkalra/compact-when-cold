@@ -15,8 +15,11 @@ says so in one line, and then sends the same message.
   message is sent again automatically.** This covers a session resumed after a long break, or one the idle
   compaction did not reach. Nobody has to resend; messages that arrive during the compaction are held
   too and sent in order. It works in the terminal and in SDK hosts such as T3 Code, automation messages
-  included. The sender first sees a "prompt dropped by a hook" line (that is the hold); the real answer
-  follows once the compaction is done.
+  included. The sender first sees a "prompt dropped by a hook" line (that is the hold), then one line that
+  the compaction worked and how big the context was and is (`compacted 170k → 22k tokens; sending your
+  message now.`); the real answer follows. The idle compaction says the same after it ran (`compacted while
+  idle: 103k → 33k tokens.`). T3 Code draws a mod's `$.ui.log` lines nowhere, so the mod also raises its own
+  `/cache-tax notice` command, whose answer T3 shows as a message from the mod.
 - **If that compaction fails, the message is not sent.** One line says the cache is cold and compaction
   failed, to run `/compact` and send it again, and repeats the held text so nothing is lost. A cold full
   context is never sent without a person acting. (`/cache-tax guard warn` sends it with its price instead.)

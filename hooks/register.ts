@@ -51,6 +51,8 @@ export type State = {
   held: string[] | null
   testCommand: string
   compactions: number
+  /** Sizes the engine reported for the latest compaction, read back when the line is written. */
+  lastCompaction: { before: number | null; after: number | null } | null
   last: PingRecord | null
   stopped: string | null
 }
@@ -195,11 +197,27 @@ async function idleCompact($: EngineInterface, s: State) {
   $.ui.log(`compact-when-cold: idle ${fmtDuration(now - s.lastRequestAt)} with ${s.ctx.toLocaleString('en-US')} tokens of context; compacting now, while the cache is still warm, so the next message does not re-write it.`)
   const ok = await compactNow($, s)
   // A turn has to run before the cache can be called cold again; until then nothing is held.
-  if (ok) s.compacted = true
+  if (ok) {
+    s.compacted = true
+    announce($, s, 'compacted while idle:', '.')
+  }
+}
+
+/**
+ * One line in the thread that a compaction happened, with the sizes the engine reported. Terminal and desktop draw it; SDK
+ * hosts receive it as a `ui_log` event, which T3 Code 0.1.16 does not draw (it draws only the engine's own notices, and only
+ * inside a run), so there the hold line is still the only sign.
+ */
+function announce($: EngineInterface, s: State, lead: string, tail: string) {
+  const c = s.lastCompaction
+  const sizes = c && c.before != null && c.after != null ? ` ${fmtTok(c.before)} → ${fmtTok(c.after)} tokens` : ''
+  $.ui.log(`compact-when-cold: ${lead}${sizes}${tail}`)
 }
 
 /** Compacts through the path the session accepts; resolves false when it could not. */
 async function compactNow($: EngineInterface, s: State): Promise<boolean> {
+  // Filled by the session.compact hook once this compaction lands; a stale figure must never be reported.
+  s.lastCompaction = null
   try {
     const r = await $.session.compact()
     if (r.skip) $.ui.log(`compact-when-cold: compaction skipped (${r.skip}).`)
@@ -239,7 +257,7 @@ async function compactThenResend($: EngineInterface, s: State) {
   }
   // A turn has to run before the cache can be called cold again; until then nothing is held a second time.
   s.compacted = true
-  $.ui.log(`compact-when-cold: compacted; sending ${texts.length === 1 ? 'your message' : texts.length + ' held messages'} now.`)
+  announce($, s, 'compacted', `; sending ${texts.length === 1 ? 'your message' : texts.length + ' held messages'} now.`)
   for (const text of texts) {
     try {
       await $.prompt.submit({ text, asUser: true })
@@ -366,7 +384,7 @@ function card(s: State, now: number): string {
 export function freshState(): State {
   return {
     sid: '', deadline: 0, every: PING_AFTER_MS, always: false, lastRequestAt: 0, lastModel: null, ctx: 0, compacted: false,
-    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, idleCompacted: false, held: null, testCommand: 'compact', compactions: 0, last: null, stopped: null,
+    guard: 'compact', ttlMs: TTL_MS, bigTokens: BIG_TOKENS, ackedAt: 0, coldWritePending: false, misses: [], pending: null, compactTimer: null, idleCompacted: false, held: null, testCommand: 'compact', compactions: 0, lastCompaction: null, last: null, stopped: null,
   }
 }
 
@@ -558,6 +576,7 @@ export const register: Register = on => {
   on('session.compact', async ($, e, next) => {
     const r = await next(e)
     if (!e.agentId) {
+      s.lastCompaction = r.skip ? null : { before: r.tokensBefore ?? null, after: r.tokensAfter ?? null }
       s.compacted = true
       s.compactions += 1
       s.ctx = 0

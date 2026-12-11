@@ -1,8 +1,9 @@
 {
   "name": "compact-when-cold",
-  "version": "1.0.0",
   "description": "Claude Code mod: when the 1-hour prompt cache has gone cold on a big session, compact the old conversation first and send your message, instead of pausing it or re-writing the whole context. Keeps cache-tax's keepwarm and cost card. Based on cache-tax by Karan Bansal (MIT).",
-  "author": { "name": "Jivesh Kalra" },
+  "author": {
+    "name": "Jivesh Kalra"
+  },
   "license": "MIT",
   "repository": "https://github.com/jiveshkalra/compact-when-cold"
 }

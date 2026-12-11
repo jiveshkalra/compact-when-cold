@@ -215,8 +215,12 @@ function announceCompaction($: EngineInterface, s: State, before: number | undef
     ? `compacted${sizes}; sending ${held > 1 ? held + ' held messages' : 'your message'} now.`
     : `compacted while idle:${sizes || ' done'}.`
   $.ui.log(`compact-when-cold: ${line}`)
-  // The engine puts the plugin's name in front of a command's answer.
-  void $.command.run({ command: 'cache-tax', args: 'notice ' + line }).catch(err => $.ui.log(`compact-when-cold: could not show the compaction line (${err instanceof Error ? err.message : String(err)}).`))
+  notify($, line)
+}
+
+/** Shows one line in hosts that draw only a command's answer (T3 Code). Not awaited: see announceCompaction. The engine puts the plugin's name in front. */
+function notify($: EngineInterface, line: string) {
+  void $.command.run({ command: 'cache-tax', args: 'notice ' + line }).catch(err => $.ui.log(`compact-when-cold: could not show a notice (${err instanceof Error ? err.message : String(err)}).`))
 }
 
 /** Compacts through the path the session accepts; resolves false when it could not. */
@@ -570,6 +574,8 @@ export const register: Register = on => {
         if (s.deadline < now + AUTO_WARM_MS) {
           await startWindow($, s, AUTO_WARM_MS, s.every)
           $.ui.log(`cold write of ${fmtTok(write)} tokens paid (${fmtUsd(usd)}). Keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)} so it is not paid again today; /keepwarm off to stop.`)
+          // Once per turn: this block runs once per top-level turn, and only while no 3h window is already running.
+          notify($, `cold write of ${fmtTok(write)} tokens paid${usd == null ? '' : ` (${fmtUsd(usd)})`}; keeping the cache warm for ${fmtDuration(AUTO_WARM_MS)}.`)
         }
       }
     }

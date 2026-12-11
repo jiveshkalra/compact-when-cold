@@ -19,7 +19,8 @@ says so in one line, and then sends the same message.
   the compaction worked and how big the context was and is (`compacted 170k → 22k tokens; sending your
   message now.`); the real answer follows. The idle compaction says the same after it ran (`compacted while
   idle: 103k → 33k tokens.`). T3 Code draws a mod's `$.ui.log` lines nowhere, so the mod also raises its own
-  `/cache-tax notice` command, whose answer T3 shows as a message from the mod.
+  `/cache-tax notice` command, whose answer T3 shows as a message from the mod. The same channel carries the
+  cost line after a cold write is paid (`cold write of 25k tokens paid ($0.05); keeping the cache warm for 3h00m.`).
 - **If that compaction fails, the message is not sent.** One line says the cache is cold and compaction
   failed, to run `/compact` and send it again, and repeats the held text so nothing is lost. A cold full
   context is never sent without a person acting. (`/cache-tax guard warn` sends it with its price instead.)
@@ -58,8 +59,13 @@ Then, at the prompt of a terminal Claude Code session:
 Answer `y` to add the marketplace, then press Enter for the user scope. From a shell instead:
 
 ```sh
-claude plugin install compact-when-cold --marketplace jiveshkalra/compact-when-cold
+claude plugin marketplace add jiveshkalra/compact-when-cold
+claude plugin install compact-when-cold@compact-when-cold
 ```
+
+The plugin has no `version` field, so every pushed commit is a new version. Update with
+`claude plugin marketplace update compact-when-cold && claude plugin update compact-when-cold@compact-when-cold`
+and start a new session; `claude plugin list` shows the installed commit.
 
 If you run [cache-tax](https://github.com/karanb192/claude-code-mods), turn it off
 (`claude plugin disable cache-tax@claude-code-mods`). With both on, cache-tax pauses the message

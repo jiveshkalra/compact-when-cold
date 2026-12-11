@@ -44,6 +44,9 @@ Run with `--debug-file` and look for `compact-when-cold` lines; SDK hosts also r
 
 ## Install
 
+With [jstack](https://github.com/jiveshkalra/jstack), `jstack setup` and `jstack update` do all of this
+(`claude-cache-mod`, which also keeps the mod current). By hand:
+
 Mods need function hooks, which are early access. Add this to `~/.claude/settings.json`:
 
 ```json
